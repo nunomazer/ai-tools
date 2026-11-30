@@ -2,6 +2,8 @@
 
 Custom two-line status line for the Claude Code CLI displaying session information and quota usage. Supports multiple concurrent Claude accounts on the same machine via `CLAUDE_CONFIG_DIR`.
 
+Includes [`claude-usage`](#multi-account-dashboard-claude-usage), a terminal dashboard with the quota and the open sessions of every account.
+
 ```
 Opus 4.6 · 📁 my-project  🌿 main±3 📝 +156−23 · ⏩ 4m32s · 📊 42% · 🧩 71↓ 17.6k↑ · 💲 1.37
 ⏰ Session ↺2h30m (20:45) ██████░░░░ 55% · 📅 Week ↺fri 14:00 ████░░░░░░ 35% · opus ██████░░░░ 60%
@@ -133,9 +135,60 @@ Percentage values use colors to indicate usage level:
 | 📅 | **Week (7d)** | `📅 Week ↺fri 14:00 ████░░░░░░ 35%` | 7-day window usage. Shows weekday and time of reset |
 | — | **Per-model** | `opus ██████░░░░ 60%` | Per-model 7-day usage (opus, sonnet, haiku). Only shown when data is available |
 | — | **Extra usage** | `extra ██░░░░ 18% $3.60/$20.00` | Pay-as-you-go credits, if enabled. Shows usage percentage and USD amounts (the API sends minor units; `decimal_places` converts them) |
-| ☁️ | **Amazon Bedrock** | `☁️ Bedrock · rw-mfa · us-east-1 · no plan quota` | Replaces the whole line when `CLAUDE_CODE_USE_BEDROCK` is set: the session bills the AWS account, so the subscription quota does not apply. Shows `AWS_PROFILE` and `AWS_REGION` |
+| ☁️ | **Amazon Bedrock** | `☁️ Bedrock · my-profile · us-east-1 · no plan quota` | Replaces the whole line when `CLAUDE_CODE_USE_BEDROCK` is set: the session bills the AWS account, so the subscription quota does not apply. Shows `AWS_PROFILE` and `AWS_REGION` |
 
 Each item displays a progress bar using the same color coding (green/yellow/red).
+
+## Multi-account dashboard (claude-usage)
+
+`claude-usage` shows the 5-hour and weekly windows of every account side by side, to pick an account before hitting a limit. Accounts are listed by the soonest weekly reset first: that account's remaining quota is lost soonest.
+
+```
+Claude · quotas                                                                                         14:58
+  ACCOUNT     PLAN   5H                     WEEK                       SESSIONS                          DATA
+  work        team   █████░░░░░  52% 16:40  ███████░░░  73% sun 20:58  1 running · 3 idle (2 forgotten)  now
+▶ personal    max    ░░░░░░░░░░   1% 19:28  █████░░░░░  47% tue 04:58  2 running                         2h ago · token expired
+  enterprise  ent    no window limits                                  —                                 5h ago · token expired
+```
+
+Output is in English unless your system locale is Portuguese; `lang = en` or `lang = pt-BR` in the repository-wide configuration sets it explicitly (see [Configuration](../README.md#configuration)). The status line follows the same setting.
+
+`install.sh` links it as `~/.local/bin/claude-usage`. Point it at the folder that holds one `CLAUDE_CONFIG_DIR` per account (every subfolder with a `.credentials.json` is an account):
+
+```bash
+export CLAUDE_USAGE_ACCOUNTS_DIR=~/path/to/claude-accounts   # or: claude-usage --accounts-dir DIR
+claude-usage                        # print once
+claude-usage --watch                # redraw every 30s (--watch N for N seconds); Ctrl+C to quit
+claude-usage --sessions --watch     # full board: quota plus every open session
+```
+
+| Text | Meaning |
+|------|---------|
+| `▶` | Account of the current shell's `CLAUDE_CONFIG_DIR` |
+| `reset` | The cached reset time has passed; the window has restarted since the data was read |
+| `token expired` | The account's OAuth token has expired; the last cached value is shown. Using that account in Claude Code refreshes it |
+| `fetch failed` | The API call failed; the last cached value is shown |
+| `no window limits` | The plan has no 5h/weekly windows (e.g. usage-based enterprise) |
+
+The dashboard shares the status line cache and never refreshes OAuth tokens: refreshing rotates the refresh token and can log Claude Code out.
+
+### Open sessions (Linux)
+
+The `SESSIONS` column summarizes each account's live Claude Code sessions, e.g. `1 running · 8 idle (5 forgotten)`. A session is *forgotten* when it has been idle for more than 24 hours; the count turns red once any of them has been idle for more than 72 hours.
+
+`claude-usage --sessions` (also with `--watch`) adds one block per account below the table, running sessions first and then the longest-idle ones. The time next to the state is how long the session has been in it ("running for 2min", "idle for 4d"). Session names are shown in full when the terminal is wide enough and shortened only as much as its width requires:
+
+```
+work · 4 sessions · 1,2 GB
+  running  for 2min   bg           release-notes           docs                opened 1h ago     250 MB
+  idle     for 4d     interactive  api-refactor            web-app             opened 9d ago     380 MB
+  idle     for 1d     interactive  checkout-flow           web-app             opened 2d ago     310 MB
+  idle     for 5h     interactive  Review payment retries  billing             opened 9h ago     290 MB
+```
+
+The output adapts to the terminal size. When the table is wider than the window, the bars shrink from 10 to 5 cells, and then the session summary switches to a compact form (`1▶ 8‖ (5!)`: running, idle, forgotten). With `--watch`, session blocks are trimmed to the window height: rows are shared round-robin across accounts, so each block keeps its top (running or most forgotten) sessions, and hidden rows are counted as `… +N sessions`. Outside a terminal the size defaults to 140×40.
+
+Sessions come from `<CLAUDE_CONFIG_DIR>/sessions/<pid>.json`. A file counts only when its process is alive on this machine: `/proc/<pid>/stat` must report the same start time as `procStart`, and `pidDomain` must match this machine, which drops stale files, reused PIDs and sessions synced from another computer. Only the folder name of each session's working directory is shown. The dashboard never closes sessions.
 
 ## Cache
 
@@ -143,7 +196,7 @@ Cached data is written to `/tmp/claude-statusline-cache/<account-hash>/` to avoi
 
 | File | TTL | Content |
 |------|-----|---------|
-| `quota.json` | 60s | Quota data from the Anthropic API |
+| `quota.json` | 60s | Quota data from the Anthropic API, plus `_fetched_at` (epoch of the last successful fetch). The file mtime marks the last attempt and drives the backoff |
 | `debug_input.json` | — | Last JSON input received (for debugging) |
 
 To clear cache for **all** accounts:
@@ -157,3 +210,6 @@ rm -rf /tmp/claude-statusline-cache
 - Python 3.10+
 - Git (for branch information)
 - Claude Code account with OAuth (for quota data)
+- Linux, for the open sessions in `claude-usage` (read from `/proc`)
+
+Run the tests from this folder with `python3 -m unittest discover -s tests -t . -v` (stdlib only, no network).

@@ -5,32 +5,24 @@ Line 1: model · effort · dir · git · context · api time · cost · lines
 Line 2: quota bars — 5h · 7d · per-model · extra usage
 """
 
-import hashlib
 import io
 import json
 import os
 import subprocess
 import sys
 import time
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+import quota
+from i18n import t
+from termfmt import (
+    BOLD, CYAN, DIM, RESET, SEP, YELLOW,
+    bar, color_for, expires_at, time_until,
+)
+
 # Force UTF-8 output (required for block chars on some terminals)
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
-
-# ── ANSI ─────────────────────────────────────────────────────────────────────
-RESET  = "\033[0m"
-BOLD   = "\033[1m"
-DIM    = "\033[2m"
-CYAN   = "\033[36m"
-GREEN  = "\033[32m"
-YELLOW = "\033[33m"
-RED    = "\033[31m"
-
-FILL  = "█"
-EMPTY = "░"
-SEP   = f" {DIM}·{RESET} "
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
@@ -40,18 +32,7 @@ def get_config_dir() -> Path:
     return Path(env) if env else Path.home() / ".claude"
 
 
-def get_cache_dir() -> Path:
-    """Per-account cache dir so concurrent sessions on different accounts don't collide."""
-    account_id = hashlib.sha1(str(get_config_dir()).encode()).hexdigest()[:12]
-    d = Path("/tmp/claude-statusline-cache") / account_id
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
-CACHE_DIR        = get_cache_dir()
-CREDENTIALS_FILE = get_config_dir() / ".credentials.json"
-USAGE_URL        = "https://api.anthropic.com/api/oauth/usage"
-QUOTA_CACHE_TTL  = 60   # seconds — back off from API
+CACHE_DIR = quota.cache_dir_for(get_config_dir())
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -78,47 +59,6 @@ def cache_touch(key: str) -> None:
     f = CACHE_DIR / f"{key}.cache"
     if f.exists():
         f.touch()
-
-
-def color_for(pct: float) -> str:
-    if pct >= 80:
-        return RED
-    if pct >= 50:
-        return YELLOW
-    return GREEN
-
-
-def bar(pct: float, width: int = 10) -> str:
-    pct = max(0.0, min(100.0, float(pct)))
-    filled = round(pct / 100 * width)
-    c = color_for(pct)
-    return f"{c}{FILL * filled}{DIM}{EMPTY * (width - filled)}{RESET}"
-
-
-def time_until(iso: str, show_clock: bool = False) -> str:
-    try:
-        target = datetime.fromisoformat(iso)
-        delta = int((target - datetime.now(timezone.utc)).total_seconds())
-        if delta <= 0:
-            return "now"
-        h, m = delta // 3600, (delta % 3600) // 60
-        remaining = f"{h}h{m:02d}m" if h else f"{m}m"
-        if show_clock:
-            local = target.astimezone().strftime("%H:%M")
-            return f"{remaining} ({local})"
-        return remaining
-    except Exception:
-        return "?"
-
-
-def expires_at(iso: str) -> str:
-    """Return weekday + local time for the expiration timestamp."""
-    try:
-        dt = datetime.fromisoformat(iso).astimezone()
-        days_pt = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"]
-        return f"{days_pt[dt.weekday()]} {dt.strftime('%H:%M')}"
-    except Exception:
-        return "?"
 
 
 def fmt_cost(v: float | str) -> str:
@@ -208,62 +148,6 @@ def get_bedrock_target() -> tuple[str, str] | None:
 
 # ── Quota ─────────────────────────────────────────────────────────────────────
 
-def get_access_token() -> str | None:
-    try:
-        data = json.loads(CREDENTIALS_FILE.read_text())
-        return data.get("claudeAiOauth", {}).get("accessToken")
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return None
-
-
-def fetch_usage_api() -> dict | None:
-    token = get_access_token()
-    if not token:
-        return None
-    try:
-        req = urllib.request.Request(
-            USAGE_URL,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "anthropic-beta": "oauth-2025-04-20",
-                "Content-Type": "application/json",
-                "User-Agent": "claude-code/1.0",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            if resp.status == 200:
-                return json.loads(resp.read())
-    except Exception:
-        pass
-    return None
-
-
-def get_quota() -> dict | None:
-    cache_file = CACHE_DIR / "quota.json"
-
-    if cache_file.exists() and (time.time() - cache_file.stat().st_mtime) < QUOTA_CACHE_TTL:
-        try:
-            return json.loads(cache_file.read_text())
-        except json.JSONDecodeError:
-            pass
-
-    data = fetch_usage_api()
-    if data:
-        cache_file.write_text(json.dumps(data))
-        return data
-
-    # Fetch failed — serve stale but bump mtime to back off
-    if cache_file.exists():
-        try:
-            stale = json.loads(cache_file.read_text())
-            cache_file.touch()
-            return stale
-        except json.JSONDecodeError:
-            pass
-
-    return None
-
-
 def quota_from_input(data: dict) -> dict | None:
     """
     Build a minimal quota dict from the session's rate_limits input.
@@ -337,26 +221,26 @@ def build_line1(data: dict) -> str:
     return SEP.join(parts)
 
 
-def build_line2(quota: dict | None) -> str:
-    if not quota:
-        return f"{DIM}quota unavailable{RESET}"
+def build_line2(usage: dict | None) -> str:
+    if not usage:
+        return f"{DIM}{t('sl.quota_unavailable')}{RESET}"
 
     segments = []
 
     # 5-hour window
-    fh = quota.get("five_hour")
+    fh = usage.get("five_hour")
     if fh:
         u = fh["utilization"]
         segments.append(
-            f"{BOLD}{CYAN}⏰{RESET} Session ↺{time_until(fh.get('resets_at', ''), show_clock=True)} {bar(u)} {color_for(u)}{fmt_pct(u)}{RESET}"
+            f"{BOLD}{CYAN}⏰{RESET} {t('sl.session')} ↺{time_until(fh.get('resets_at', ''), show_clock=True)} {bar(u)} {color_for(u)}{fmt_pct(u)}{RESET}"
         )
 
     # 7-day total
-    sd = quota.get("seven_day")
+    sd = usage.get("seven_day")
     if sd:
         u = sd["utilization"]
         segments.append(
-            f"📅 Week ↺{expires_at(sd.get('resets_at', ''))} {bar(u)} {color_for(u)}{fmt_pct(u)}{RESET}"
+            f"📅 {t('sl.week')} ↺{expires_at(sd.get('resets_at', ''))} {bar(u)} {color_for(u)}{fmt_pct(u)}{RESET}"
         )
 
     # Per-model 7-day (only non-null entries)
@@ -368,19 +252,19 @@ def build_line2(quota: dict | None) -> str:
         "seven_day_cowork":     "cowork",
     }
     for key, label in per_model.items():
-        entry = quota.get(key)
+        entry = usage.get(key)
         if entry:
             u = entry["utilization"]
             segments.append(f"{label} {bar(u, 6)} {color_for(u)}{fmt_pct(u)}{RESET}")
 
     # iguana_necktie — unknown internal feature, show if populated
-    iguana = quota.get("iguana_necktie")
+    iguana = usage.get("iguana_necktie")
     if iguana:
         u = iguana.get("utilization", 0)
         segments.append(f"🦎 {bar(u, 6)} {color_for(u)}{fmt_pct(u)}{RESET}")
 
     # Extra usage (pay-as-you-go credits) — only when enabled; amounts come in minor units
-    extra = quota.get("extra_usage") or {}
+    extra = usage.get("extra_usage") or {}
     if extra.get("is_enabled"):
         scale = 10 ** (extra.get("decimal_places") or 0)
         u     = extra.get("utilization") or 0
@@ -391,12 +275,12 @@ def build_line2(quota: dict | None) -> str:
             f"{DIM}${used:.2f}/${limit:.2f}{RESET}"
         )
 
-    return SEP.join(segments) if segments else f"{DIM}quota: no data{RESET}"
+    return SEP.join(segments) if segments else f"{DIM}{t('sl.no_data')}{RESET}"
 
 
 def build_line2_bedrock(profile: str, region: str) -> str:
     """Bedrock sessions bill the AWS account, so the subscription quota does not apply."""
-    return SEP.join([f"☁️  {BOLD}Bedrock{RESET}", profile, region, f"{DIM}no plan quota{RESET}"])
+    return SEP.join([f"☁️  {BOLD}Bedrock{RESET}", profile, region, f"{DIM}{t('sl.no_plan_quota')}{RESET}"])
 
 
 def main() -> None:
@@ -408,8 +292,8 @@ def main() -> None:
     if bedrock:
         print(build_line2_bedrock(*bedrock))
         return
-    quota = get_quota() or quota_from_input(data)
-    print(build_line2(quota))
+    usage = quota.get_quota(get_config_dir()).data or quota_from_input(data)
+    print(build_line2(usage))
 
 
 if __name__ == "__main__":

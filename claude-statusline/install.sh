@@ -69,6 +69,14 @@ else:
     print(f"Updated settings: {settings_path}")
 PY
 
+# Dashboard command (claude-usage) — idempotent symlink into ~/.local/bin
+DASHBOARD="$SCRIPT_DIR/claude_usage.py"
+BIN_DIR="$HOME/.local/bin"
+mkdir -p "$BIN_DIR"
+chmod +x "$DASHBOARD"
+ln -sfn "$DASHBOARD" "$BIN_DIR/claude-usage"
+echo "Dashboard: claude-usage (set CLAUDE_USAGE_ACCOUNTS_DIR)"
+
 echo ""
 echo "Done! Restart Claude Code to see the status line."
 echo ""
