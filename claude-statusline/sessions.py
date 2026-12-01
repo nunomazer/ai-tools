@@ -8,6 +8,7 @@ from another machine are left out. Linux only; read-only.
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +19,10 @@ FORGOTTEN_AFTER = 24 * 3600
 LONG_FORGOTTEN_AFTER = 72 * 3600
 
 STAT_STARTTIME_INDEX = 19   # field 22 of /proc/<pid>/stat, counted after the "(comm)" field
+
+TITLE_CHUNK_BYTES = 64 * 1024
+TITLE_MAX_BYTES = 8 * 1024 * 1024   # transcripts can reach hundreds of MB; the title is repeated near the end
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9-]+$")
 
 
 @dataclass(frozen=True)
@@ -102,6 +107,49 @@ def _text(value: object) -> str:
     return "".join(ch for ch in value if ord(ch) >= 32 and ord(ch) != 127)
 
 
+def _parse_ai_title(line: bytes) -> str | None:
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(record, dict) or record.get("type") != "ai-title":
+        return None
+    title = _text(record.get("aiTitle"))
+    return title or None
+
+
+def read_ai_title(config_dir: Path, session_id: object) -> str | None:
+    """
+    Latest "ai-title" record of the session transcript: the title Claude Code shows in the terminal.
+    Reads the transcript backwards in chunks, up to TITLE_MAX_BYTES.
+    """
+    if not isinstance(session_id, str) or not SESSION_ID_RE.match(session_id):
+        return None
+    try:
+        transcript = next((config_dir / "projects").glob(f"*/{session_id}.jsonl"), None)
+        if transcript is None:
+            return None
+        with transcript.open("rb") as f:
+            position = f.seek(0, os.SEEK_END)
+            carry, scanned = b"", 0
+            while position > 0 and scanned < TITLE_MAX_BYTES:
+                step = min(TITLE_CHUNK_BYTES, position)
+                position -= step
+                f.seek(position)
+                lines = (f.read(step) + carry).split(b"\n")
+                scanned += step
+                carry = lines[0] if position > 0 else b""
+                complete = lines[1:] if position > 0 else lines
+                for line in reversed(complete):
+                    if b'"ai-title"' in line:
+                        title = _parse_ai_title(line)
+                        if title:
+                            return title
+    except OSError:
+        return None
+    return None
+
+
 def _read_session(path: Path, pid_domain: str | None, proc_root: Path) -> Session | None:
     try:
         raw = json.loads(path.read_text())
@@ -119,9 +167,12 @@ def _read_session(path: Path, pid_domain: str | None, proc_root: Path) -> Sessio
     if proc_start is None or process_start(pid, proc_root) != str(proc_start):
         return None
     cwd = _text(raw.get("cwd"))
+    name = _text(raw.get("name"))
+    if raw.get("nameSource") == "derived":
+        name = read_ai_title(path.parent.parent, raw.get("sessionId")) or name
     return Session(
         pid=pid,
-        name=_text(raw.get("name")),
+        name=name,
         project=Path(cwd).name if cwd else "",
         kind=_text(raw.get("kind")),
         status=_text(raw.get("status")),

@@ -56,7 +56,7 @@ def session(name: str = "s", status: str = "idle", idle_hours: float | None = 1,
     )
 
 
-class ListSessionsTests(unittest.TestCase):
+class SessionsFixture(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         base = Path(self._tmp.name)
@@ -71,6 +71,8 @@ class ListSessionsTests(unittest.TestCase):
     def listed(self, domain: str | None = DOMAIN) -> list[Session]:
         return list_sessions(self.cfg, domain, self.proc)
 
+
+class ListSessionsTests(SessionsFixture):
     def test_lists_live_session_with_fields(self):
         fake_process(self.proc, 10, "100")
         write_session(self.cfg, 10)
@@ -171,6 +173,75 @@ class ListSessionsTests(unittest.TestCase):
         write_session(self.cfg, 10, cwd="/secret/path/proj")
 
         self.assertNotIn("/secret", repr(self.listed()))
+
+
+def write_transcript(config_dir: Path, session_id: str, lines: list[str], folder: str = "-w-proj") -> Path:
+    d = config_dir / "projects" / folder
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f"{session_id}.jsonl"
+    f.write_text("\n".join(lines) + "\n")
+    return f
+
+
+def ai_title(title: str, session_id: str = "abc") -> str:
+    return json.dumps({"type": "ai-title", "aiTitle": title, "sessionId": session_id})
+
+
+class SessionTitleTests(SessionsFixture):
+    def test_derived_name_uses_latest_ai_title(self):
+        fake_process(self.proc, 10, "100")
+        write_session(self.cfg, 10, name="realwired-13", nameSource="derived", sessionId="abc")
+        write_transcript(self.cfg, "abc", [ai_title("Old title"), '{"type":"user"}', ai_title("Painel de fila de reviews de PRs")])
+
+        self.assertEqual(self.listed()[0].name, "Painel de fila de reviews de PRs")
+
+    def test_user_name_wins_over_ai_title(self):
+        fake_process(self.proc, 10, "100")
+        write_session(self.cfg, 10, name="OP-2040", nameSource="user", sessionId="abc")
+        write_transcript(self.cfg, "abc", [ai_title("Something else")])
+
+        self.assertEqual(self.listed()[0].name, "OP-2040")
+
+    def test_auto_name_wins_over_ai_title(self):
+        fake_process(self.proc, 10, "100")
+        write_session(self.cfg, 10, name="Painel de consumo", nameSource="auto", sessionId="abc")
+        write_transcript(self.cfg, "abc", [ai_title("Something else")])
+
+        self.assertEqual(self.listed()[0].name, "Painel de consumo")
+
+    def test_derived_name_without_transcript_is_kept(self):
+        fake_process(self.proc, 10, "100")
+        write_session(self.cfg, 10, name="hubrasil-f2", nameSource="derived", sessionId="abc")
+
+        self.assertEqual(self.listed()[0].name, "hubrasil-f2")
+
+    def test_title_found_across_read_chunks(self):
+        fake_process(self.proc, 10, "100")
+        write_session(self.cfg, 10, name="x-1", nameSource="derived", sessionId="abc")
+        filler = [json.dumps({"type": "user", "text": "y" * 1000})] * 300
+        write_transcript(self.cfg, "abc", [ai_title("Early title")] + filler)
+
+        self.assertEqual(self.listed()[0].name, "Early title")
+
+    def test_corrupt_title_lines_are_ignored(self):
+        fake_process(self.proc, 10, "100")
+        write_session(self.cfg, 10, name="x-1", nameSource="derived", sessionId="abc")
+        write_transcript(self.cfg, "abc", [ai_title("Good"), '{"type":"ai-title", broken', '{"type":"ai-title","aiTitle":42}'])
+
+        self.assertEqual(self.listed()[0].name, "Good")
+
+    def test_title_control_characters_are_stripped(self):
+        fake_process(self.proc, 10, "100")
+        write_session(self.cfg, 10, name="x-1", nameSource="derived", sessionId="abc")
+        write_transcript(self.cfg, "abc", [ai_title("Bad\x1b[2Jtitle")])
+
+        self.assertEqual(self.listed()[0].name, "Bad[2Jtitle")
+
+    def test_session_id_with_path_characters_is_ignored(self):
+        fake_process(self.proc, 10, "100")
+        write_session(self.cfg, 10, name="x-1", nameSource="derived", sessionId="../../etc")
+
+        self.assertEqual(self.listed()[0].name, "x-1")
 
 
 class PidDomainTests(unittest.TestCase):

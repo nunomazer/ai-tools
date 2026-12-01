@@ -176,7 +176,7 @@ The dashboard shares the status line cache and never refreshes OAuth tokens: ref
 
 The `SESSIONS` column summarizes each account's live Claude Code sessions, e.g. `1 running · 8 idle (5 forgotten)`. A session is *forgotten* when it has been idle for more than 24 hours; the count turns red once any of them has been idle for more than 72 hours.
 
-`claude-usage --sessions` (also with `--watch`) adds one block per account below the table, running sessions first and then the longest-idle ones. The time next to the state is how long the session has been in it ("running for 2min", "idle for 4d"). Session names are shown in full when the terminal is wide enough and shortened only as much as its width requires:
+`claude-usage --sessions` (also with `--watch`) adds one block per account below the table, running sessions first and then the longest-idle ones. The time next to the state is how long the session has been in it ("running for 2min", "idle for 4d"). The name is the title Claude Code shows in the terminal: the latest `ai-title` of the session transcript, or the name you gave it with `/rename`. Names are shown in full when the terminal is wide enough and shortened only as much as its width requires:
 
 ```
 work · 4 sessions · 1,2 GB
